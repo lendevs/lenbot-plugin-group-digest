@@ -7,8 +7,8 @@ sizes: the card, RADIUS for blocks and pictures, and full pills. Only avatars an
 
 lenbot-plugin-asoul, lenbot-plugin-bilibili and lenbot-plugin-group-digest ship this file unchanged; edit
 all three together. All sizes are logical pixels at 2x, half the CSS pixels of the original 1200-wide
-template. Text goes through the font chain, so a symbol the main font lacks comes from the next font, and
-one no font has is left out.
+template. Text goes through the font chain (including system color emoji fonts), so symbols and emoji the
+main font lacks still draw, and only codepoints no font has are left out.
 """
 
 from __future__ import annotations
@@ -61,8 +61,16 @@ SUPERSAMPLE = 4
 # Symbols and kaomoji the bundled font lacks; only fonts present on this machine are used.
 FALLBACK_FONTS = ("/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
                   "/System/Library/Fonts/Apple Symbols.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                  "/usr/share/fonts/dejavu/DejaVuSans.ttf",
                   "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+                  "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                  "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc")
+COLOR_EMOJI_FONTS = ("/System/Library/Fonts/Apple Color Emoji.ttc",
+                     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+                     "/usr/share/fonts/google-noto-emoji-fonts/NotoColorEmoji.ttf",
+                     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+                     "C:/Windows/Fonts/seguiemj.ttf")
+EMOJI_STRIKES = (109, 96, 64, 160)
 
 
 def px(value: float) -> int:
@@ -124,15 +132,69 @@ def has_glyph(font: ImageFont.FreeTypeFont, char: str) -> bool:
     return _signature(font, char) != _signature(font, _NOTDEF_PROBE)
 
 
+@lru_cache(maxsize=16)
+def _open_emoji_font(path: Path) -> ImageFont.FreeTypeFont | None:
+    for strike in EMOJI_STRIKES:
+        try:
+            return ImageFont.truetype(str(path), strike)
+        except OSError:
+            continue
+    return None
+
+
+@lru_cache(maxsize=16)
+def _emoji_notdef(font: ImageFont.FreeTypeFont) -> bytes | None:
+    strike = font.size
+    canvas = Image.new("RGBA", (strike * 4, strike * 2), (0, 0, 0, 0))
+    ImageDraw.Draw(canvas).text((strike // 2, round(strike * 1.25)), _NOTDEF_PROBE, font=font,
+                                embedded_color=True, anchor="ls")
+    box = canvas.getbbox()
+    return None if box is None else canvas.crop(box).tobytes()
+
+
+@lru_cache(maxsize=2048)
+def _render_emoji(font: ImageFont.FreeTypeFont, cluster: str) -> Image.Image | None:
+    if "\ufe0e" in cluster or all(ord(c) < 128 for c in cluster):
+        return None
+    strike = font.size
+    candidates = (cluster, cluster.replace("\ufe0f", "")) if "\ufe0f" in cluster else (cluster,)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        canvas = Image.new("RGBA", (strike * 4, strike * 2), (0, 0, 0, 0))
+        ImageDraw.Draw(canvas).text((strike // 2, round(strike * 1.25)), candidate, font=font,
+                                    embedded_color=True, anchor="ls")
+        box = canvas.getbbox()
+        if box is None:
+            continue
+        cropped = canvas.crop(box)
+        if cropped.tobytes() == _emoji_notdef(font):
+            continue
+        w, h = cropped.size
+        side = max(w, h, round(strike * 0.85))
+        framed = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        framed.paste(cropped, ((side - w) // 2, (side - h) // 2))
+        return framed
+    return None
+
+
+def _prefers_color_emoji(cluster: str) -> bool:
+    if "\ufe0e" in cluster:
+        return False
+    return ("\ufe0f" in cluster or "\u20e3" in cluster or "\u200d" in cluster
+            or any(0x1F3FB <= ord(c) <= 0x1F3FF or 0x1F1E6 <= ord(c) <= 0x1F1FF for c in cluster))
+
+
 @dataclass(frozen=True)
 class Fonts:
-    """A variable-weight main font followed by fallbacks for symbols it lacks.
+    """A variable-weight main font followed by emoji and symbol fallbacks.
 
     A static main font keeps its only weight and draws heavy text with a thin same-color stroke.
     """
     main: Path
     fallbacks: tuple[Path, ...] = ()
     index: int = 0
+    emoji: tuple[Path, ...] = ()
 
     @lru_cache(maxsize=256)
     def get(self, size: float, weight: int = 400) -> ImageFont.FreeTypeFont:
@@ -155,7 +217,29 @@ class Fonts:
 
     @lru_cache(maxsize=256)
     def chain(self, size: float, weight: int = 400) -> tuple[ImageFont.FreeTypeFont, ...]:
-        return (self.get(size, weight), *(ImageFont.truetype(str(path), px(size)) for path in self.fallbacks))
+        return (self.get(size, weight), *self.fallback_chain(size))
+
+    @lru_cache(maxsize=256)
+    def fallback_chain(self, size: float) -> tuple[ImageFont.FreeTypeFont, ...]:
+        return tuple(ImageFont.truetype(str(path), px(size)) for path in self.fallbacks)
+
+    def emoji_glyph(self, cluster: str) -> Image.Image | None:
+        for path in self.emoji:
+            font = _open_emoji_font(path)
+            if font is not None and (image := _render_emoji(font, cluster)) is not None:
+                return image
+        return None
+
+    def resolve(self, cluster: str, size: float, weight: int = 400) -> ImageFont.FreeTypeFont | Image.Image | None:
+        base = next((c for c in cluster if not unicodedata.combining(c) and c not in "︎️‍"), cluster[:1])
+        if _prefers_color_emoji(cluster) and (image := self.emoji_glyph(cluster)) is not None:
+            return image
+        main = self.get(size, weight)
+        if has_glyph(main, base):
+            return main
+        if (image := self.emoji_glyph(cluster)) is not None:
+            return image
+        return next((font for font in self.fallback_chain(size) if has_glyph(font, base)), None)
 
     def pick(self, cluster: str, size: float, weight: int = 400) -> ImageFont.FreeTypeFont | None:
         chain = self.chain(size, weight)
@@ -164,7 +248,8 @@ class Fonts:
 
 
 def load_fonts(main: Path, index: int = 0) -> Fonts:
-    return Fonts(main, tuple(Path(path) for path in FALLBACK_FONTS if Path(path).is_file()), index)
+    return Fonts(main, tuple(Path(path) for path in FALLBACK_FONTS if Path(path).is_file()), index,
+                 tuple(Path(path) for path in COLOR_EMOJI_FONTS if Path(path).is_file()))
 
 
 def clusters(text: str) -> list[str]:
@@ -182,21 +267,29 @@ class Style:
         return self.weight
 
 
-def segments(fonts: Fonts, text: str, style: Style) -> list[tuple[str, ImageFont.FreeTypeFont]]:
-    out: list[tuple[str, ImageFont.FreeTypeFont]] = []
+def glyph_emoji_size(style: Style) -> int:
+    return px(style.size * 1.18)
+
+
+def segments(fonts: Fonts, text: str, style: Style) -> list[tuple[str, ImageFont.FreeTypeFont | Image.Image]]:
+    out: list[tuple[str, ImageFont.FreeTypeFont | Image.Image]] = []
     for cluster in clusters(text):
-        font = fonts.pick(cluster, style.size, style.wght)
-        if font is None:
+        resolved = fonts.resolve(cluster, style.size, style.wght)
+        if resolved is None:
             continue
-        if out and out[-1][1] is font:
-            out[-1] = (out[-1][0] + cluster, font)
+        if isinstance(resolved, Image.Image):
+            out.append((cluster, resolved))
+        elif out and out[-1][1] is resolved:
+            out[-1] = (out[-1][0] + cluster, resolved)
         else:
-            out.append((cluster, font))
+            out.append((cluster, resolved))
     return out
 
 
 def measure(fonts: Fonts, text: str, style: Style) -> int:
-    return round(sum(font.getlength(part) for part, font in segments(fonts, text, style)))
+    icon = glyph_emoji_size(style) + px(1)
+    return round(sum(icon if isinstance(font, Image.Image) else font.getlength(part)
+                     for part, font in segments(fonts, text, style)))
 
 
 def draw_text(canvas: Image.Image, fonts: Fonts, x: float, y: float, text: str, style: Style,
@@ -213,10 +306,18 @@ def draw_text(canvas: Image.Image, fonts: Fonts, x: float, y: float, text: str, 
     draw = ImageDraw.Draw(canvas)
     fill = color or style.color
     stroke = fonts.stroke(style)
+    icon = glyph_emoji_size(style)
+    advance_icon = icon + px(1)
+    mid_y = baseline - cap / 2
     cursor = left
     for part, font in segments(fonts, text, style):
-        draw.text((cursor, baseline), part, font=font, fill=fill, anchor="ls", stroke_width=stroke, stroke_fill=fill)
-        cursor += font.getlength(part)
+        if isinstance(font, Image.Image):
+            picture = font.resize((icon, icon), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(picture, (round(cursor + px(0.5)), round(mid_y - icon / 2)))
+            cursor += advance_icon
+        else:
+            draw.text((cursor, baseline), part, font=font, fill=fill, anchor="ls", stroke_width=stroke, stroke_fill=fill)
+            cursor += font.getlength(part)
     return round(left + width)
 
 
@@ -262,10 +363,11 @@ def emoji_size(style: Style) -> int:
 
 
 def layout(fonts: Fonts, runs: Sequence[Run], style: Style, width: int) -> list[Line]:
-    """Lines of ('text', cluster, advance, font) and ('image', image, advance, None); CJK may break anywhere."""
+    """Lines of ('text', cluster, advance, font), ('emoji', cluster, advance, img) and ('image', img, advance, None)."""
     lines = [Line()]
     used = 0
     icon = emoji_size(style)
+    glyph_icon = glyph_emoji_size(style)
     for run in runs:
         if run.image is not None:
             units = [("image", run.image, icon + px(2), None)]
@@ -275,9 +377,11 @@ def layout(fonts: Fonts, runs: Sequence[Run], style: Style, width: int) -> list[
                 if cluster in ("\n", "\r\n"):
                     units.append(("break", None, 0, None))
                     continue
-                font = fonts.pick(cluster, style.size, style.wght)
-                if font is not None:
-                    units.append(("text", cluster, font.getlength(cluster), font))
+                resolved = fonts.resolve(cluster, style.size, style.wght)
+                if isinstance(resolved, Image.Image):
+                    units.append(("emoji", cluster, glyph_icon + px(1.5), resolved))
+                elif resolved is not None:
+                    units.append(("text", cluster, resolved.getlength(cluster), resolved))
         for unit in units:
             if unit[0] == "break":
                 lines.append(Line())
@@ -327,6 +431,7 @@ def draw_lines(canvas: Image.Image, fonts: Fonts, lines, x: int, y: int, style: 
     height = line_height(style, ratio)
     cap = cap_height(fonts.get(style.size, style.wght))
     icon = emoji_size(style)
+    glyph_icon = glyph_emoji_size(style)
     draw = ImageDraw.Draw(canvas)
     fill = color or style.color
     stroke = fonts.stroke(style)
@@ -339,6 +444,12 @@ def draw_lines(canvas: Image.Image, fonts: Fonts, lines, x: int, y: int, style: 
             if kind == "image":
                 picture = value.convert("RGBA").resize((icon, icon), Image.Resampling.LANCZOS)
                 canvas.alpha_composite(picture, (round(cursor + px(1)), y + (height - icon) // 2))
+                cursor += advance
+                index += 1
+                continue
+            if kind == "emoji":
+                picture = font.resize((glyph_icon, glyph_icon), Image.Resampling.LANCZOS)
+                canvas.alpha_composite(picture, (round(cursor + px(0.75)), round(baseline - cap / 2 - glyph_icon / 2)))
                 cursor += advance
                 index += 1
                 continue

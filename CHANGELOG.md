@@ -1,3 +1,7 @@
+# 1.4.1
+
+- `card_kit.py` 支持加载彩色 Emoji 位图字体（`NotoColorEmoji.ttf`、`Apple Color Emoji.ttc`、`seguiemj.ttf`）并按行高做 RGBA 贴图排版，过滤 `.notdef` 缺字占位字形。
+
 # 1.4.0
 
 - 日报卡片与 asoul、bilibili 统一为 `astrbot_plugin_asoul` 的 B 站卡片样式：白底、顶部粉色细线、小标签加大标题的头部、小标题分节，原话使用转发块样式；去掉 LenBot 图标。
